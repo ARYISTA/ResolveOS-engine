@@ -1,0 +1,44 @@
+name: CI
+
+# Security model:
+# - `pull_request` (never `pull_request_target`): PRs from forks run with a read-only
+#   token and no access to repository secrets.
+# - Workflow uses no secrets; tests run against the mock LLM provider only, so no
+#   API key is needed and none is exposed.
+# - Third-party actions are pinned to full commit SHAs (tag shown in the comment).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest (Python 3.12, locked dependencies)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UV_PYTHON: '3.12'
+      LLM_PROVIDER: mock
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Run tests
+        run: uv run --frozen pytest -v
