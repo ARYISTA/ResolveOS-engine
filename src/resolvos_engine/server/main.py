@@ -8,7 +8,7 @@ import threading
 
 from resolvos_engine.callback.client import GrpcBackendCallbackClient
 from resolvos_engine.config import get_settings
-from resolvos_engine.llm.client import build_llm_client
+from resolvos_engine.llm.client import LLMConfigurationError, build_llm_client
 from resolvos_engine.logging_setup import configure_logging, get_logger
 from resolvos_engine.server.grpc_server import ResolutionEngineServicer, build_grpc_server
 from resolvos_engine.workflow.checkpointer import build_checkpointer
@@ -22,12 +22,17 @@ def main() -> int:
     configure_logging(settings.log_level)
     logger = get_logger(__name__)
 
+    try:
+        llm_client = build_llm_client(settings)
+    except LLMConfigurationError as exc:
+        logger.error("invalid_configuration", error=str(exc))
+        return 2
+
     callback_client = GrpcBackendCallbackClient(
         target=settings.backend_callback_target,
         timeout_seconds=settings.callback_timeout_seconds,
         max_retries=settings.callback_max_retries,
     )
-    llm_client = build_llm_client(settings)
     checkpointer, sqlite_conn = build_checkpointer(settings)
 
     nodes = WorkflowNodes(

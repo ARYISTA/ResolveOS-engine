@@ -11,7 +11,7 @@ from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
 from resolvos_engine.callback.client import BackendCallbackClientProtocol, BackendCallbackError
-from resolvos_engine.llm.client import LLMClientProtocol, LLMInferenceError
+from resolvos_engine.llm.client import UNSPECIFIED_VERSION, LLMClientProtocol, LLMInferenceError
 from resolvos_engine.llm.schemas import DecisionOutput, TokenUsage
 from resolvos_engine.logging_setup import get_logger
 from resolvos_engine.money import MoneyError, money_str, parse_money
@@ -279,7 +279,12 @@ class WorkflowNodes:
             decision_version=dec_version,
         )
 
+        model_config = dict(state.get("model_config") or {})
+        if usage.served_model and model_config.get("version") == UNSPECIFIED_VERSION:
+            model_config["version"] = usage.served_model
+
         return {
+            "model_config": model_config,
             "decision": dec_out.decision,
             "recommended_amount": rec_amount_str,
             "confidence": dec_out.confidence,

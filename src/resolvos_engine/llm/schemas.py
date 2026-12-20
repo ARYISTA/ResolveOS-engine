@@ -65,3 +65,4 @@ class TokenUsage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    served_model: str = ""  # model name reported by the provider

@@ -9,6 +9,9 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+
+
 class EngineSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -32,12 +35,13 @@ class EngineSettings(BaseSettings):
     llm_intake_model: str = Field(default="", alias="LLM_INTAKE_MODEL")
     llm_decision_model: str = Field(default="", alias="LLM_DECISION_MODEL")
     llm_risk_model: str = Field(default="", alias="LLM_RISK_MODEL")
-    llm_base_url: str = Field(default="https://api.openai.com/v1", alias="LLM_BASE_URL")
+    llm_base_url: str = Field(default=OPENAI_BASE_URL, alias="LLM_BASE_URL")
     llm_api_key: str = Field(default="", alias="LLM_API_KEY")
     llm_temperature: float = Field(default=0.0, alias="LLM_TEMPERATURE")
     llm_timeout_seconds: float = Field(default=30.0, alias="LLM_TIMEOUT_SECONDS")
     llm_max_retries: int = Field(default=2, alias="LLM_MAX_RETRIES")
-    llm_model_version: str = Field(default="2024-07-18", alias="LLM_MODEL_VERSION")
+    # Blank: the model name reported by the provider is recorded instead.
+    llm_model_version: str = Field(default="", alias="LLM_MODEL_VERSION")
 
     def intake_model(self) -> str:
         return self.llm_intake_model.strip() or self.llm_model

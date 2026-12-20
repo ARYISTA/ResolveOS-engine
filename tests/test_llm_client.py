@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
+from decimal import Decimal
 
 import httpx
 import pytest
 
 from resolvos_engine.config import EngineSettings
-from resolvos_engine.llm.client import LLMInferenceError, OpenAICompatibleLLMClient
+from resolvos_engine.llm.client import (
+    LLMConfigurationError,
+    LLMInferenceError,
+    LLMOutputError,
+    LLMProviderError,
+    MockLLMClient,
+    OpenAICompatibleLLMClient,
+    build_llm_client,
+)
+from resolvos_engine.workflow.nodes import WorkflowNodes
+from tests.conftest import FakeBackendCallbackClient
 
 
 def test_requires_api_key_when_hosted_provider_configured():
@@ -146,3 +158,113 @@ def test_ollama_provider_routes_per_agent_models():
     _, _ = client.run_risk("failed", 2500.0, 2500.0, 1, True, dec)
     assert seen_models == ["qwen2.5:3b", "qwen2.5:7b", "mistral:7b"]
     assert client.model_config_dict["model"] == "intake=qwen2.5:3b,decision=qwen2.5:7b,risk=mistral:7b"
+
+
+def _hosted(handler, **settings) -> OpenAICompatibleLLMClient:
+    return OpenAICompatibleLLMClient(
+        EngineSettings(LLM_PROVIDER="openai", LLM_API_KEY="sk-secret", **{"LLM_MAX_RETRIES": 0, **settings}),
+        http_client=httpx.Client(base_url="https://api.openai.com/v1", transport=httpx.MockTransport(handler)),
+    )
+
+
+def _raises(exc: Exception):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc
+
+    return handler
+
+
+_BODY = "upstream said: invalid key sk-secret"
+
+
+@pytest.mark.parametrize(
+    ("handler", "kind"),
+    [
+        (_raises(httpx.ReadTimeout("slow sk-secret")), "timeout"),
+        (_raises(httpx.ConnectError("refused sk-secret")), "connection"),
+        (lambda r: httpx.Response(429, text=_BODY), "rate_limited"),
+        (lambda r: httpx.Response(503, text=_BODY), "http_503"),
+        (lambda r: httpx.Response(401, text=_BODY), "http_401"),
+        (lambda r: httpx.Response(302, text=_BODY), "http_302"),
+        (lambda r: httpx.Response(200, text=_BODY), "bad_response"),
+        (lambda r: httpx.Response(200, json={"error": _BODY}), "bad_response"),
+    ],
+)
+def test_infrastructure_failures_are_typed_and_leak_nothing(handler, kind: str):
+    with pytest.raises(LLMProviderError) as info:
+        _hosted(handler).run_intake("t", Decimal("1.00"))
+    assert info.value.kind == kind
+    assert "sk-secret" not in str(info.value)
+    assert "upstream" not in str(info.value)
+
+
+@pytest.mark.parametrize("content", [None, "not json", "[]", '{"intent": "customer wrote sk-secret"}'])
+def test_bad_model_output_is_not_an_infrastructure_failure(content):
+    handler = lambda r: httpx.Response(200, json={"choices": [{"message": {"content": content}}]})  # noqa: E731
+    with pytest.raises(LLMOutputError) as info:
+        _hosted(handler).run_intake("t", Decimal("1.00"))
+    assert "sk-secret" not in str(info.value)
+
+
+def test_non_transient_http_error_is_not_retried():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(401)
+
+    with pytest.raises(LLMProviderError):
+        _hosted(handler, LLM_MAX_RETRIES=2).run_intake("t", Decimal("1.00"))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"LLM_PROVIDER": "openai", "LLM_API_KEY": "  "},
+        {"LLM_PROVIDER": "openai", "LLM_API_KEY": "k", "LLM_BASE_URL": ""},
+        {"LLM_PROVIDER": "openai", "LLM_API_KEY": "k", "LLM_BASE_URL": "api.example.com/v1"},
+        {"LLM_PROVIDER": "openai", "LLM_API_KEY": "k", "LLM_MODEL": " "},
+        # Would otherwise send another provider's key to api.openai.com.
+        {"LLM_PROVIDER": "openai_compatible", "LLM_API_KEY": "k"},
+    ],
+)
+def test_incomplete_hosted_configuration_is_refused_at_startup(settings, monkeypatch):
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    with pytest.raises(LLMConfigurationError):
+        build_llm_client(EngineSettings(**settings))
+
+
+def test_recorded_model_metadata_is_not_invented():
+    body = {
+        "model": "gpt-4o-mini-2024-07-18",
+        "choices": [{"message": {"content": json.dumps({"intent": "i", "confidence": 0.5, "summary": "s"})}}],
+        "usage": None,
+    }
+    client = _hosted(lambda r: httpx.Response(200, json=body), LLM_MODEL_VERSION="")
+    config = client.model_config_dict
+    assert (config["provider"], config["model"], config["version"]) == ("openai", "gpt-4o-mini", "unspecified")
+    assert config["date"] == datetime.now(timezone.utc).date().isoformat()
+
+    _, usage = client.run_intake("t", Decimal("1.00"))
+    assert usage.served_model == "gpt-4o-mini-2024-07-18"
+
+
+def test_default_model_version_is_not_claimed_for_other_models(monkeypatch):
+    monkeypatch.delenv("LLM_MODEL_VERSION", raising=False)
+    assert EngineSettings(LLM_PROVIDER="ollama", LLM_MODEL="qwen2.5:7b").llm_model_version == ""
+
+
+def test_decision_records_the_model_the_provider_served():
+    class Served(MockLLMClient):
+        def run_decision(self, **kw):
+            out, usage = super().run_decision(**kw)
+            return out, usage.model_copy(update={"served_model": "gpt-4o-mini-2024-07-18"})
+
+    nodes = WorkflowNodes(FakeBackendCallbackClient(), Served(EngineSettings(LLM_PROVIDER="mock")))
+    state = {
+        "tenant_id": "t", "case_id": "c", "requested_amount": "1.00", "transaction_amount": "1.00",
+        "policy_chunks": [{"chunkId": "chk-1", "excerpt": "e"}],
+        "model_config": {"provider": "openai", "model": "gpt-4o-mini", "version": "unspecified", "date": "d"},
+    }
+    assert nodes.decision(state)["model_config"]["version"] == "gpt-4o-mini-2024-07-18"
