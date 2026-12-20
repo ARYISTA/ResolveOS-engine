@@ -84,6 +84,7 @@ class ResolutionState(TypedDict, total=False):
     pep_verdict: str  # ALLOW | DENY | ESCALATE
     pep_checks: list[dict[str, Any]]
     pep_reason: str
+    enforced_amount: str  # exact amount submitted to EnforceDecision
 
     # Node 7: HUMAN_REVIEW
     human_decision: str  # APPROVED | REJECTED

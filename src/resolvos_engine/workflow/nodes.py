@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
-from resolvos_engine.callback.client import BackendCallbackClientProtocol, BackendCallbackError
-from resolvos_engine.llm.client import LLMClientProtocol, LLMInferenceError
+from resolvos_engine.callback.client import BackendCallbackClientProtocol
+from resolvos_engine.llm.client import LLMClientProtocol
 from resolvos_engine.llm.schemas import DecisionOutput
 from resolvos_engine.logging_setup import get_logger
+from resolvos_engine.money import money_str, parse_money
 from resolvos_engine.workflow.state import ResolutionState, compute_decision_version
 
 logger = get_logger(__name__)
@@ -64,9 +65,9 @@ class WorkflowNodes:
 
         try:
             ctx = self._cb.get_case_context(tenant_id=tenant_id, case_id=case_id, trace_id=trace_id)
-            req_amt = float(Decimal(state["requested_amount"]))
+            req_amt = parse_money(state["requested_amount"], "requested_amount")
             intake_out, usage = self._llm.run_intake(state.get("ticket_text", ""), req_amt)
-        except (BackendCallbackError, LLMInferenceError, InvalidOperation, Exception) as exc:
+        except Exception as exc:
             logger.error("node_failed", node=node, case_id=case_id, error=str(exc))
             _emit({"kind": "NODE_FAILED", "node": node, "error": str(exc)})
             return {"failed_node": node, "error": str(exc), "completed": False}
@@ -87,7 +88,7 @@ class WorkflowNodes:
             "customer_name": ctx.customer_name,
             "customer_tier": ctx.customer_tier,
             "customer_dispute_count": ctx.customer_dispute_count,
-            "transaction_amount": str(ctx.transaction_amount),
+            "transaction_amount": money_str(ctx.transaction_amount),
             "transaction_status": ctx.transaction_status,
             "merchant": ctx.merchant,
             "occurred_at": ctx.occurred_at,
@@ -188,8 +189,8 @@ class WorkflowNodes:
         case_id = state["case_id"]
 
         try:
-            req_amt = float(Decimal(state["requested_amount"]))
-            txn_amt = float(Decimal(state.get("transaction_amount") or "0"))
+            req_amt = parse_money(state["requested_amount"], "requested_amount")
+            txn_amt = parse_money(state.get("transaction_amount"), "transaction_amount")
             dec_out, usage = self._llm.run_decision(
                 ticket_text=state.get("ticket_text", ""),
                 requested_amount=req_amt,
@@ -205,7 +206,7 @@ class WorkflowNodes:
             return {"failed_node": node, "error": str(exc), "completed": False}
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
-        rec_amount_str = f"{dec_out.recommended_amount:.2f}"
+        rec_amount_str = money_str(dec_out.recommended_amount)
         dec_version = compute_decision_version(
             tenant_id=tenant_id,
             case_id=case_id,
@@ -255,11 +256,11 @@ class WorkflowNodes:
         case_id = state["case_id"]
 
         try:
-            req_amt = float(Decimal(state["requested_amount"]))
-            txn_amt = float(Decimal(state.get("transaction_amount") or "0"))
+            req_amt = parse_money(state["requested_amount"], "requested_amount")
+            txn_amt = parse_money(state.get("transaction_amount"), "transaction_amount")
             dec_obj = DecisionOutput(
                 decision=state["decision"],  # type: ignore[arg-type]
-                recommended_amount=float(Decimal(state["recommended_amount"])),
+                recommended_amount=Decimal(state["recommended_amount"]),
                 confidence=float(state["confidence"]),
                 reasoning_summary=state.get("reasoning_summary", "N/A") or "N/A",
             )
@@ -311,11 +312,13 @@ class WorkflowNodes:
         trace_id = state["trace_id"]
 
         try:
+            # Recorded with the verdict: ALLOW authorises this amount and no other.
+            enforced_amount = money_str(parse_money(state["recommended_amount"], "recommended_amount"))
             pep_res = self._cb.enforce_decision(
                 tenant_id=tenant_id,
                 case_id=case_id,
                 decision=state["decision"],
-                recommended_amount=state["recommended_amount"],
+                recommended_amount=enforced_amount,
                 confidence=float(state["confidence"]),
                 risk_level=state["risk_level"],
                 trace_id=trace_id,
@@ -340,6 +343,7 @@ class WorkflowNodes:
         requires_hitl = pep_res.verdict == "ESCALATE"
         updates: dict[str, Any] = {
             "pep_verdict": pep_res.verdict,
+            "enforced_amount": enforced_amount,
             "pep_checks": checks,
             "pep_reason": pep_res.reason,
             "requires_human_review": requires_hitl,
@@ -400,14 +404,9 @@ class WorkflowNodes:
         approved_amount_str = str(resume_payload.get("approved_amount") or state.get("recommended_amount") or "0")
 
         if decision == "APPROVED":
-            try:
-                approved_dec = Decimal(approved_amount_str)
-                txn_dec = Decimal(state.get("transaction_amount") or "0")
-            except InvalidOperation as exc:
-                raise ValueError(f"Invalid approved_amount: {approved_amount_str}") from exc
-            if approved_dec <= 0:
-                raise ValueError("Approved amount must be strictly positive")
-            if txn_dec > 0 and approved_dec > txn_dec:
+            approved_dec = parse_money(approved_amount_str, "approved_amount", positive=True)
+            txn_dec = parse_money(state.get("transaction_amount"), "transaction_amount")
+            if approved_dec > txn_dec:
                 raise ValueError(
                     f"Approved amount {approved_dec} exceeds verified transaction amount {txn_dec}"
                 )
@@ -415,7 +414,7 @@ class WorkflowNodes:
             output: dict[str, Any] = {
                 "reviewer": reviewer,
                 "decision": "APPROVED",
-                "approvedAmount": float(approved_dec),
+                "approvedAmount": approved_dec,
                 "summary": f"Human review approved by {reviewer} for ₹{approved_dec:.2f}.",
                 "message": f"Human Reviewer: approved refund of ₹{approved_dec:.2f}",
             }
@@ -426,7 +425,7 @@ class WorkflowNodes:
             return {
                 "human_decision": "APPROVED",
                 "human_reviewer": reviewer,
-                "human_approved_amount": f"{approved_dec:.2f}",
+                "human_approved_amount": money_str(approved_dec),
                 "human_comment": comment,
                 "human_decision_version": expected_version,
             }
@@ -463,7 +462,11 @@ class WorkflowNodes:
         # Guard: only execute if PEP returned ALLOW or human explicitly APPROVED
         pep_verdict = state.get("pep_verdict")
         human_decision = state.get("human_decision")
-        if pep_verdict != "ALLOW" and human_decision != "APPROVED":
+        if pep_verdict == "ALLOW":
+            authorized_amount = state.get("enforced_amount")
+        elif pep_verdict == "ESCALATE" and human_decision == "APPROVED":
+            authorized_amount = state.get("human_approved_amount")
+        else:
             err = f"Execution refused: unauthorized state (pep_verdict={pep_verdict}, human_decision={human_decision})"
             _emit({"kind": "NODE_FAILED", "node": node, "error": err})
             return {"failed_node": node, "error": err, "completed": False}
@@ -472,17 +475,13 @@ class WorkflowNodes:
         if state.get("refund_status") == "SUCCESS" and state.get("completed"):
             return {"final_verdict": "ALLOW", "completed": True}
 
-        if human_decision == "APPROVED":
-            payout_str = state.get("human_approved_amount") or state.get("recommended_amount") or "0"
-        else:
-            payout_str = state.get("recommended_amount") or state.get("requested_amount") or "0"
-
         idempotency_key = f"refund:{case_id}"
         try:
+            payout = parse_money(authorized_amount, "authorized refund amount", positive=True)
             ref_res = self._cb.execute_refund(
                 tenant_id=tenant_id,
                 case_id=case_id,
-                amount=payout_str,
+                amount=money_str(payout),
                 idempotency_key=idempotency_key,
                 trace_id=trace_id,
             )
@@ -505,11 +504,10 @@ class WorkflowNodes:
             }
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
-        payout_float = float(Decimal(payout_str))
         output = {
             "refundRef": ref_res.gateway_ref or "SUCCESS",
             "gatewayStatus": "SUCCESS",
-            "amount": payout_float,
+            "amount": payout,
             "summary": "Payment gateway transaction reversed. Credit notification dispatched.",
             "message": "Execution Agent: refund executed via payment gateway",
         }

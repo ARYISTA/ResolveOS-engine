@@ -10,6 +10,7 @@ from typing import Protocol
 import grpc
 
 from resolvos_engine.logging_setup import get_logger
+from resolvos_engine.money import MoneyError, parse_money
 from resolvos_engine.proto.resolvos.engine.v1 import callback_pb2, callback_pb2_grpc, engine_pb2
 
 logger = get_logger(__name__)
@@ -217,13 +218,17 @@ class GrpcBackendCallbackClient:
                 req, timeout=self._timeout, metadata=self._metadata(tenant_id, trace_id)
             ),
         )
+        try:
+            transaction_amount = parse_money(resp.transaction_amount, "transaction_amount")
+        except MoneyError as exc:
+            raise BackendCallbackError("GetCaseContext", None, str(exc)) from exc
         return CaseContextData(
             customer_id=resp.customer_id,
             customer_name=resp.customer_name,
             customer_tier=resp.customer_tier,
             customer_dispute_count=resp.customer_dispute_count,
             transaction_id=resp.transaction_id,
-            transaction_amount=Decimal(resp.transaction_amount or "0"),
+            transaction_amount=transaction_amount,
             transaction_status=resp.transaction_status,
             merchant=resp.merchant,
             occurred_at=resp.occurred_at,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from decimal import Decimal
 from typing import Any, Iterable
 
 from langgraph.types import Command
@@ -14,6 +15,12 @@ from resolvos_engine.proto.resolvos.engine.v1 import engine_pb2
 from resolvos_engine.workflow.state import ResolutionState, make_thread_id
 
 logger = get_logger(__name__)
+
+
+def _wire_default(value: Any) -> Any:
+    # Spring and the frontend read amounts as JSON numbers. money.py bounds them to 14 digits,
+    # so this conversion at the wire boundary is lossless.
+    return float(value) if isinstance(value, Decimal) else str(value)
 
 
 class WorkflowRunner:
@@ -59,7 +66,7 @@ class WorkflowRunner:
                 node_completed=engine_pb2.NodeCompletedEvent(
                     node=payload["node"],
                     duration_ms=int(payload["duration_ms"]),
-                    output_json=json.dumps(payload["output"], default=str),
+                    output_json=json.dumps(payload["output"], default=_wire_default),
                 ),
             )
         if kind == "NODE_FAILED":
