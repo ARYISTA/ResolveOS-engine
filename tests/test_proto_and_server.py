@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import grpc
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 
-from resolvos_engine.config import EngineSettings
+import resolvos_engine.server.main as engine_main
+from resolvos_engine.config import EngineSettings, get_settings
 from resolvos_engine.proto.resolvos.engine.v1 import engine_pb2, engine_pb2_grpc
 from resolvos_engine.server.grpc_server import ResolutionEngineServicer, build_grpc_server
 from tests.conftest import TEST_SERVICE_TOKEN, authenticated_channel
@@ -55,3 +57,35 @@ def test_minimal_grpc_server_streams_events_and_validates_inputs():
             assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     finally:
         server.stop(grace=1)
+
+
+def test_shutdown_lets_running_cases_finish_before_closing_the_checkpoint_db(monkeypatch):
+    order: list[str] = []
+
+    class Stopped:
+        def wait(self, timeout=None):
+            order.append("cases finished")
+
+    class FakeServer:
+        def start(self):
+            pass
+
+        def stop(self, grace):
+            return Stopped()
+
+    class FakeConnection:
+        def close(self):
+            order.append("database closed")
+
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("SERVICE_AUTH_TOKEN", TEST_SERVICE_TOKEN)
+    monkeypatch.setattr(engine_main, "build_grpc_server", lambda settings, servicer: (FakeServer(), 1))
+    monkeypatch.setattr(engine_main, "build_checkpointer", lambda settings: (MemorySaver(), FakeConnection()))
+    # Deliver the stop signal as soon as the handler is registered.
+    monkeypatch.setattr(engine_main.signal, "signal", lambda signum, handler: handler(signum, None))
+    get_settings.cache_clear()
+    try:
+        assert engine_main.main() == 0
+    finally:
+        get_settings.cache_clear()
+    assert order == ["cases finished", "database closed"]

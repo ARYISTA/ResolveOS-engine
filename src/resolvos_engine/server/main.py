@@ -75,7 +75,7 @@ def main() -> int:
     try:
         stop_event.wait()
     finally:
-        server.stop(grace=5)
+        server.stop(grace=5).wait()  # running cases still need the clients below
         callback_client.close()
         if sqlite_conn is not None:
             sqlite_conn.close()
