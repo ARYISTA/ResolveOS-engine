@@ -10,14 +10,20 @@ from typing import Any
 from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
-from resolvos_engine.callback.client import BackendCallbackClientProtocol
-from resolvos_engine.llm.client import LLMClientProtocol
-from resolvos_engine.llm.schemas import DecisionOutput
+from resolvos_engine.callback.client import BackendCallbackClientProtocol, BackendCallbackError
+from resolvos_engine.llm.client import LLMClientProtocol, LLMInferenceError
+from resolvos_engine.llm.schemas import DecisionOutput, TokenUsage
 from resolvos_engine.logging_setup import get_logger
-from resolvos_engine.money import money_str, parse_money
+from resolvos_engine.money import MoneyError, money_str, parse_money
 from resolvos_engine.workflow.state import ResolutionState, compute_decision_version
 
 logger = get_logger(__name__)
+
+PEP_VERDICTS = frozenset({"ALLOW", "DENY", "ESCALATE"})
+
+
+class WorkflowDataError(ValueError):
+    """Spring answered with a value outside the contract."""
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -39,6 +45,44 @@ def _merge_usage(existing: dict[str, int] | None, add_prompt: int, add_completio
     base["completion_tokens"] += add_completion
     base["total_tokens"] += add_total
     return base
+
+
+def _public_error(exc: Exception) -> str:
+    """Error text for the UI: only messages this engine or Spring wrote for a reader."""
+    if isinstance(exc, BackendCallbackError):
+        text = exc.public_message
+    elif isinstance(exc, (LLMInferenceError, MoneyError, WorkflowDataError)):
+        text = str(exc)
+    else:
+        text = f"Unexpected engine error ({type(exc).__name__})"
+    return " ".join(text.split())[:300]
+
+
+def _fail(node: str, case_id: str, exc: Exception) -> dict[str, Any]:
+    logger.error("node_failed", node=node, case_id=case_id, error_type=type(exc).__name__, error=str(exc))
+    public = _public_error(exc)
+    _emit({"kind": "NODE_FAILED", "node": node, "error": public})
+    return {"failed_node": node, "error": public, "completed": False}
+
+
+def _abstain(requested_amount: Decimal, reason: str) -> DecisionOutput:
+    """No grounded recommendation exists: ask for human input and claim no confidence."""
+    return DecisionOutput(
+        decision="NEEDS_INFO",
+        recommended_amount=requested_amount,
+        confidence=0.0,
+        reasoning_summary=reason,
+    )
+
+
+def _ground(decision: DecisionOutput, chunks: list[dict[str, Any]], requested_amount: Decimal) -> DecisionOutput:
+    """Accept a decision only if its citations were retrieved for this case."""
+    retrieved = {c["chunkId"] for c in chunks}
+    if not set(decision.cited_chunk_ids) <= retrieved:
+        return _abstain(requested_amount, "The model cited policy clauses that were not retrieved for this case.")
+    if decision.decision in ("APPROVE_REFUND", "PARTIAL_REFUND") and not decision.cited_chunk_ids:
+        return _abstain(requested_amount, "The model recommended a refund without citing a policy clause.")
+    return decision
 
 
 class WorkflowNodes:
@@ -68,9 +112,7 @@ class WorkflowNodes:
             req_amt = parse_money(state["requested_amount"], "requested_amount")
             intake_out, usage = self._llm.run_intake(state.get("ticket_text", ""), req_amt)
         except Exception as exc:
-            logger.error("node_failed", node=node, case_id=case_id, error=str(exc))
-            _emit({"kind": "NODE_FAILED", "node": node, "error": str(exc)})
-            return {"failed_node": node, "error": str(exc), "completed": False}
+            return _fail(node, case_id, exc)
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
         entities = intake_out.entities.model_dump()
@@ -123,9 +165,7 @@ class WorkflowNodes:
                 trace_id=trace_id,
             )
         except Exception as exc:
-            logger.error("node_failed", node=node, case_id=case_id, error=str(exc))
-            _emit({"kind": "NODE_FAILED", "node": node, "error": str(exc)})
-            return {"failed_node": node, "error": str(exc), "completed": False}
+            return _fail(node, case_id, exc)
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
         checks = [{"rule": c.rule, "passed": c.passed, "reason": c.reason} for c in res.checks]
@@ -160,11 +200,11 @@ class WorkflowNodes:
                 trace_id=trace_id,
             )
         except Exception as exc:
-            logger.error("node_failed", node=node, case_id=case_id, error=str(exc))
-            _emit({"kind": "NODE_FAILED", "node": node, "error": str(exc)})
-            return {"failed_node": node, "error": str(exc), "completed": False}
+            return _fail(node, case_id, exc)
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        # A chunk that cannot be cited or read is not evidence.
+        chunks = [c for c in chunks if c.chunk_id.strip() and c.excerpt.strip()]
         citations = [c.to_frontend_dict() for c in chunks]
         top_score = chunks[0].similarity_score if chunks else 0.0
         output = {
@@ -191,19 +231,23 @@ class WorkflowNodes:
         try:
             req_amt = parse_money(state["requested_amount"], "requested_amount")
             txn_amt = parse_money(state.get("transaction_amount"), "transaction_amount")
-            dec_out, usage = self._llm.run_decision(
-                ticket_text=state.get("ticket_text", ""),
-                requested_amount=req_amt,
-                transaction_amount=txn_amt,
-                customer_tier=state.get("customer_tier", "Standard"),
-                validation_passed=bool(state.get("validation_valid", False)),
-                validation_summary=state.get("validation_message", ""),
-                policy_excerpts=state.get("policy_chunks", []),
-            )
+            chunks = state.get("policy_chunks") or []
+            if chunks:
+                dec_out, usage = self._llm.run_decision(
+                    ticket_text=state.get("ticket_text", ""),
+                    requested_amount=req_amt,
+                    transaction_amount=txn_amt,
+                    customer_tier=state.get("customer_tier", "Standard"),
+                    validation_passed=bool(state.get("validation_valid", False)),
+                    validation_summary=state.get("validation_message", ""),
+                    policy_excerpts=chunks,
+                )
+                dec_out = _ground(dec_out, chunks, req_amt)
+            else:
+                dec_out = _abstain(req_amt, "No active policy clauses were retrieved for this case.")
+                usage = TokenUsage()
         except Exception as exc:
-            logger.error("node_failed", node=node, case_id=case_id, error=str(exc))
-            _emit({"kind": "NODE_FAILED", "node": node, "error": str(exc)})
-            return {"failed_node": node, "error": str(exc), "completed": False}
+            return _fail(node, case_id, exc)
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
         rec_amount_str = money_str(dec_out.recommended_amount)
@@ -220,6 +264,7 @@ class WorkflowNodes:
             "recommendedAmount": dec_out.recommended_amount,
             "confidence": dec_out.confidence,
             "reasoningSummary": dec_out.reasoning_summary,
+            "citedChunkIds": dec_out.cited_chunk_ids,
             "decisionVersion": dec_version,
             "summary": f"Recommendation: {dec_out.decision} ({int(dec_out.confidence * 100)}% confidence).",
             "message": f"Decision Agent: recommended {dec_out.decision} for ₹{rec_amount_str}",
@@ -239,6 +284,7 @@ class WorkflowNodes:
             "recommended_amount": rec_amount_str,
             "confidence": dec_out.confidence,
             "reasoning_summary": dec_out.reasoning_summary,
+            "cited_chunk_ids": dec_out.cited_chunk_ids,
             "decision_version": dec_version,
             "token_usage": _merge_usage(
                 state.get("token_usage"),
@@ -273,9 +319,7 @@ class WorkflowNodes:
                 decision=dec_obj,
             )
         except Exception as exc:
-            logger.error("node_failed", node=node, case_id=case_id, error=str(exc))
-            _emit({"kind": "NODE_FAILED", "node": node, "error": str(exc)})
-            return {"failed_node": node, "error": str(exc), "completed": False}
+            return _fail(node, case_id, exc)
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
         output = {
@@ -323,10 +367,10 @@ class WorkflowNodes:
                 risk_level=state["risk_level"],
                 trace_id=trace_id,
             )
+            if pep_res.verdict not in PEP_VERDICTS:
+                raise WorkflowDataError("Policy enforcement returned an unknown verdict")
         except Exception as exc:
-            logger.error("node_failed", node=node, case_id=case_id, error=str(exc))
-            _emit({"kind": "NODE_FAILED", "node": node, "error": str(exc)})
-            return {"failed_node": node, "error": str(exc), "completed": False}
+            return _fail(node, case_id, exc)
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
         checks = [{"rule": c.rule, "passed": c.passed, "reason": c.reason} for c in pep_res.checks]
@@ -486,9 +530,7 @@ class WorkflowNodes:
                 trace_id=trace_id,
             )
         except Exception as exc:
-            logger.error("node_failed", node=node, case_id=case_id, error=str(exc))
-            _emit({"kind": "NODE_FAILED", "node": node, "error": str(exc)})
-            return {"failed_node": node, "error": str(exc), "refund_status": "FAILED", "completed": False}
+            return {**_fail(node, case_id, exc), "refund_status": "FAILED"}
 
         if ref_res.status != "SUCCESS":
             err = ref_res.error or "Payment gateway execution failed"

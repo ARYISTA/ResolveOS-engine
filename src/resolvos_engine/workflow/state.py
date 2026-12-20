@@ -73,6 +73,7 @@ class ResolutionState(TypedDict, total=False):
     recommended_amount: str
     confidence: float
     reasoning_summary: str
+    cited_chunk_ids: list[str]
     decision_version: str
 
     # Node 5: RISK

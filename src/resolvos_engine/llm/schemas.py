@@ -43,7 +43,10 @@ class DecisionOutput(BaseModel):
     recommended_amount: Money = Field(ge=0, lt=MONEY_LIMIT)
     confidence: Probability
     reasoning_summary: str = Field(min_length=1)
-    cited_chunk_ids: list[str] = Field(default_factory=list)
+    cited_chunk_ids: list[str] = Field(
+        default_factory=list,
+        description="chunkId of each policy excerpt relied on; a refund must cite at least one",
+    )
 
     @field_validator("recommended_amount")
     @classmethod

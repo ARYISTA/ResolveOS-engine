@@ -21,6 +21,15 @@ _TRANSIENT_CODES = {
 }
 
 
+# Spring writes the details of these for the caller. Others may carry addresses or SQL.
+_READABLE_CODES = {
+    grpc.StatusCode.NOT_FOUND,
+    grpc.StatusCode.PERMISSION_DENIED,
+    grpc.StatusCode.INVALID_ARGUMENT,
+    grpc.StatusCode.FAILED_PRECONDITION,
+}
+
+
 class BackendCallbackError(RuntimeError):
     """Raised when a Spring BackendCallback RPC fails."""
 
@@ -29,6 +38,11 @@ class BackendCallbackError(RuntimeError):
         self.code = code
         self.detail = detail
         super().__init__(f"BackendCallback.{operation} failed ({code}): {detail}")
+
+    @property
+    def public_message(self) -> str:
+        reason = self.detail if self.code is None or self.code in _READABLE_CODES else self.code.name
+        return f"Backend {self.operation} failed: {reason}"
 
 
 @dataclass(frozen=True)
