@@ -545,6 +545,13 @@ class WorkflowNodes:
                 idempotency_key=idempotency_key,
                 trace_id=trace_id,
             )
+        except BackendCallbackError as exc:
+            if not exc.outcome_unknown:
+                return {**_fail(node, case_id, exc), "refund_status": "FAILED"}
+            logger.error("refund_outcome_unknown", case_id=case_id, error=str(exc))
+            err = "No answer from the backend: the refund may have been paid. Retrying is safe."
+            _emit({"kind": "NODE_FAILED", "node": node, "error": err})
+            return {"failed_node": node, "error": err, "refund_status": "UNKNOWN", "completed": False}
         except Exception as exc:
             return {**_fail(node, case_id, exc), "refund_status": "FAILED"}
 
@@ -563,7 +570,7 @@ class WorkflowNodes:
 
         duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
         output = {
-            "refundRef": ref_res.gateway_ref or "SUCCESS",
+            "refundRef": ref_res.gateway_ref or ref_res.refund_id,
             "gatewayStatus": "SUCCESS",
             "amount": payout,
             "summary": "Payment gateway transaction reversed. Credit notification dispatched.",

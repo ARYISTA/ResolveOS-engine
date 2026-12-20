@@ -40,6 +40,11 @@ class BackendCallbackError(RuntimeError):
         super().__init__(f"BackendCallback.{operation} failed ({code}): {detail}")
 
     @property
+    def outcome_unknown(self) -> bool:
+        """The call may have taken effect in Spring although no answer arrived."""
+        return self.code in _TRANSIENT_CODES
+
+    @property
     def public_message(self) -> str:
         reason = self.detail if self.code is None or self.code in _READABLE_CODES else self.code.name
         return f"Backend {self.operation} failed: {reason}"
@@ -196,8 +201,8 @@ class GrpcBackendCallbackClient:
             ("trace_id", trace_id),
         ]
 
-    def _call_with_retry(self, operation: str, fn, *, allow_retry: bool = True):
-        attempts = (self._max_retries + 1) if allow_retry else 1
+    def _call_with_retry(self, operation: str, fn):
+        attempts = self._max_retries + 1
         last_exc: grpc.RpcError | None = None
         for attempt in range(attempts):
             try:
@@ -358,13 +363,13 @@ class GrpcBackendCallbackClient:
             amount=amount,
             idempotency_key=idempotency_key,
         )
-        # RefundService is idempotent by idempotency_key + ticket_id; only retry transient transport failures once.
+        # After a transport failure the refund may have happened. Spring keeps one refund per ticket
+        # and returns it for a repeat, so the identical request is safe to send again.
         resp = self._call_with_retry(
             "ExecuteRefund",
             lambda: self._stub.ExecuteRefund(
                 req, timeout=self._timeout, metadata=self._metadata(tenant_id, trace_id)
             ),
-            allow_retry=False,
         )
         return ExecuteRefundData(
             refund_id=resp.refund_id,
