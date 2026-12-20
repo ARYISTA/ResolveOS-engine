@@ -23,7 +23,8 @@ def build_checkpointer(settings: EngineSettings) -> Tuple[BaseCheckpointSaver, s
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
+    # FULL: with NORMAL a power loss can drop the latest commits, such as a case paused for review.
+    conn.execute("PRAGMA synchronous=FULL;")
 
     # Guard sqlite connection with a lock inside SqliteSaver
     saver = SqliteSaver(conn)

@@ -200,3 +200,13 @@ def test_human_rejection_skips_execution_and_completes_deny(tmp_path: pathlib.Pa
         assert len(cb.refund_executions) == 0
     finally:
         conn.close()
+
+
+def test_every_checkpoint_commit_is_synced_to_disk(tmp_path: pathlib.Path):
+    """In WAL mode synchronous=NORMAL can lose the last commits (a paused review) on power loss."""
+    _, conn = build_checkpointer(EngineSettings(CHECKPOINT_SQLITE_PATH=str(tmp_path / "cp.db")))
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+    finally:
+        conn.close()
