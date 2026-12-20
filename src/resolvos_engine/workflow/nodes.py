@@ -22,6 +22,10 @@ logger = get_logger(__name__)
 PEP_VERDICTS = frozenset({"ALLOW", "DENY", "ESCALATE"})
 
 
+class InvalidReviewError(ValueError):
+    """The reviewer decision itself is malformed or not allowed for this case."""
+
+
 class WorkflowDataError(ValueError):
     """Spring answered with a value outside the contract."""
 
@@ -83,6 +87,45 @@ def _ground(decision: DecisionOutput, chunks: list[dict[str, Any]], requested_am
     if decision.decision in ("APPROVE_REFUND", "PARTIAL_REFUND") and not decision.cited_chunk_ids:
         return _abstain(requested_amount, "The model recommended a refund without citing a policy clause.")
     return decision
+
+
+def validate_review(state: ResolutionState, payload: dict[str, Any]) -> tuple[str, Decimal | None]:
+    """Check a reviewer decision against the paused case. Returns (decision, approved amount)."""
+    if payload.get("tenant_id") and payload["tenant_id"] != state["tenant_id"]:
+        raise PermissionError("Tenant mismatch during HITL resume")
+    if payload.get("case_id") != state["case_id"]:
+        raise PermissionError("Case ID mismatch during HITL resume")
+
+    decision = payload.get("decision")
+    if decision not in ("APPROVED", "REJECTED"):
+        raise InvalidReviewError("decision must be APPROVED or REJECTED")
+    approved: Decimal | None = None
+    if decision == "APPROVED":
+        try:
+            approved = parse_money(payload.get("approved_amount"), "approved_amount", positive=True)
+        except MoneyError as exc:
+            raise InvalidReviewError(str(exc)) from exc
+
+    if not state.get("decision_version"):
+        return decision, approved  # no decision yet, so the caller refuses: not paused
+
+    # The decision must not have changed since it was escalated.
+    current_version = compute_decision_version(
+        tenant_id=state["tenant_id"],
+        case_id=state["case_id"],
+        decision=state["decision"],
+        recommended_amount=state["recommended_amount"],
+        confidence=float(state["confidence"]),
+    )
+    if current_version != state["decision_version"]:
+        raise PermissionError("Decision mutated after escalation; prior human approval cannot authorize changed decision")
+    # Optional: Spring does not send a decision_version today.
+    if payload.get("decision_version") and payload["decision_version"] != current_version:
+        raise PermissionError("Human approval bound to stale decision_version")
+
+    if approved is not None and approved > parse_money(state.get("transaction_amount"), "transaction_amount"):
+        raise InvalidReviewError("approved_amount exceeds the verified transaction amount")
+    return decision, approved
 
 
 class WorkflowNodes:
@@ -420,46 +463,14 @@ class WorkflowNodes:
         )
 
         t0 = time.perf_counter()
+        # The runner checks this before resuming; the node repeats it because it is the gate.
+        decision, approved_dec = validate_review(state, resume_payload)
         _emit({"kind": "NODE_STARTED", "node": node, "ts": _now_iso()})
 
-        if not isinstance(resume_payload, dict):
-            raise ValueError("Invalid HITL resume payload")
-
-        # Enforce tenant, case, and decision-version binding
-        resume_tenant = resume_payload.get("tenant_id")
-        if resume_tenant and resume_tenant != state["tenant_id"]:
-            raise PermissionError("Tenant mismatch during HITL resume")
-        if resume_payload.get("case_id") != state["case_id"]:
-            raise PermissionError("Case ID mismatch during HITL resume")
-
-        # Verify decision has not changed since HITL was requested
-        current_version = compute_decision_version(
-            tenant_id=state["tenant_id"],
-            case_id=state["case_id"],
-            decision=state.get("decision", ""),
-            recommended_amount=state.get("recommended_amount", "0"),
-            confidence=float(state.get("confidence", 0.0)),
-        )
-        if current_version != expected_version:
-            raise PermissionError("Decision mutated after escalation; prior human approval cannot authorize changed decision")
-
-        bound_version = resume_payload.get("decision_version")
-        if bound_version and bound_version != expected_version:
-            raise PermissionError("Human approval bound to stale decision_version")
-
-        decision = str(resume_payload.get("decision", "")).upper()
         reviewer = str(resume_payload.get("reviewer") or "Compliance Reviewer")
         comment = resume_payload.get("comment") or ""
-        approved_amount_str = str(resume_payload.get("approved_amount") or state.get("recommended_amount") or "0")
 
         if decision == "APPROVED":
-            approved_dec = parse_money(approved_amount_str, "approved_amount", positive=True)
-            txn_dec = parse_money(state.get("transaction_amount"), "transaction_amount")
-            if approved_dec > txn_dec:
-                raise ValueError(
-                    f"Approved amount {approved_dec} exceeds verified transaction amount {txn_dec}"
-                )
-
             output: dict[str, Any] = {
                 "reviewer": reviewer,
                 "decision": "APPROVED",
@@ -479,7 +490,7 @@ class WorkflowNodes:
                 "human_decision_version": expected_version,
             }
 
-        # REJECTED (fail-closed for anything other than explicit APPROVED)
+        # REJECTED
         output = {
             "reviewer": reviewer,
             "decision": "REJECTED",

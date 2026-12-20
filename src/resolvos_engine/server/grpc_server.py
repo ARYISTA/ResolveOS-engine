@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent import futures
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 
 import grpc
 import structlog
@@ -11,6 +11,7 @@ import structlog
 from resolvos_engine.config import EngineSettings
 from resolvos_engine.logging_setup import get_logger
 from resolvos_engine.proto.resolvos.engine.v1 import engine_pb2, engine_pb2_grpc
+from resolvos_engine.workflow.nodes import InvalidReviewError
 
 logger = get_logger(__name__)
 
@@ -22,6 +23,22 @@ def _extract_metadata(context: grpc.ServicerContext | None) -> dict[str, str]:
     for key, value in context.invocation_metadata() or ():
         meta[key.lower()] = str(value)
     return meta
+
+
+def _while_connected(
+    events: Iterable[engine_pb2.EngineEvent], context: grpc.ServicerContext
+) -> Iterator[engine_pb2.EngineEvent]:
+    """Forward events until the client leaves, then close the run so it releases its case lock."""
+    try:
+        for event in events:
+            if not context.is_active():
+                logger.warning("grpc_client_cancelled")
+                return
+            yield event
+    finally:
+        close = getattr(events, "close", None)
+        if close is not None:
+            close()
 
 
 class ResolutionEngineServicer(engine_pb2_grpc.ResolutionEngineServicer):
@@ -69,12 +86,7 @@ class ResolutionEngineServicer(engine_pb2_grpc.ResolutionEngineServicer):
             )
 
         try:
-            for event in self._resolve_handler(request, meta):
-                if context.is_active():
-                    yield event
-                else:
-                    logger.warning("grpc_client_cancelled_resolve")
-                    break
+            yield from _while_connected(self._resolve_handler(request, meta), context)
         except grpc.RpcError:
             raise
         except ValueError as exc:
@@ -85,7 +97,7 @@ class ResolutionEngineServicer(engine_pb2_grpc.ResolutionEngineServicer):
             context.abort(grpc.StatusCode.PERMISSION_DENIED, str(exc))
         except Exception as exc:
             logger.exception("resolve_internal_error", error=str(exc))
-            context.abort(grpc.StatusCode.INTERNAL, f"Engine resolve error: {exc}")
+            context.abort(grpc.StatusCode.INTERNAL, "Engine resolve error")
         finally:
             structlog.contextvars.clear_contextvars()
 
@@ -117,17 +129,15 @@ class ResolutionEngineServicer(engine_pb2_grpc.ResolutionEngineServicer):
             )
 
         try:
-            for event in self._resume_handler(request, meta):
-                if context.is_active():
-                    yield event
-                else:
-                    logger.warning("grpc_client_cancelled_resume")
-                    break
+            yield from _while_connected(self._resume_handler(request, meta), context)
         except grpc.RpcError:
             raise
         except KeyError as exc:
             logger.warning("resume_not_found", error=str(exc))
-            context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
+            context.abort(grpc.StatusCode.NOT_FOUND, str(exc.args[0]))
+        except InvalidReviewError as exc:
+            logger.warning("resume_invalid_review", error=str(exc))
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
         except ValueError as exc:
             logger.warning("resume_invalid_state", error=str(exc))
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
@@ -136,7 +146,7 @@ class ResolutionEngineServicer(engine_pb2_grpc.ResolutionEngineServicer):
             context.abort(grpc.StatusCode.PERMISSION_DENIED, str(exc))
         except Exception as exc:
             logger.exception("resume_internal_error", error=str(exc))
-            context.abort(grpc.StatusCode.INTERNAL, f"Engine resume error: {exc}")
+            context.abort(grpc.StatusCode.INTERNAL, "Engine resume error")
         finally:
             structlog.contextvars.clear_contextvars()
 
