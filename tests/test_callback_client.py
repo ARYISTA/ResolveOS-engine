@@ -12,6 +12,7 @@ from resolvos_engine.config import EngineSettings
 from resolvos_engine.llm.client import MockLLMClient
 from resolvos_engine.proto.resolvos.engine.v1 import callback_pb2, callback_pb2_grpc
 from resolvos_engine.workflow.nodes import WorkflowNodes
+from tests.conftest import TEST_SERVICE_TOKEN
 
 
 class FlakySpring(callback_pb2_grpc.BackendCallbackServicer):
@@ -42,7 +43,7 @@ def spring(monkeypatch):
         callback_pb2_grpc.add_BackendCallbackServicer_to_server(servicer, server)
         port = server.add_insecure_port("127.0.0.1:0")
         server.start()
-        client = GrpcBackendCallbackClient(f"127.0.0.1:{port}", timeout_seconds=5, max_retries=2)
+        client = GrpcBackendCallbackClient(f"127.0.0.1:{port}", service_token=TEST_SERVICE_TOKEN, timeout_seconds=5, max_retries=2)
         started.append((server, client))
         return servicer, client
 

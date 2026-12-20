@@ -8,6 +8,7 @@ import pytest
 from resolvos_engine.config import EngineSettings
 from resolvos_engine.proto.resolvos.engine.v1 import engine_pb2, engine_pb2_grpc
 from resolvos_engine.server.grpc_server import ResolutionEngineServicer, build_grpc_server
+from tests.conftest import TEST_SERVICE_TOKEN, authenticated_channel
 
 
 def test_minimal_grpc_server_streams_events_and_validates_inputs():
@@ -20,12 +21,12 @@ def test_minimal_grpc_server_streams_events_and_validates_inputs():
             node_started=engine_pb2.NodeStartedEvent(node="INTAKE", ts="2026-12-07T00:00:00Z"),
         )
 
-    settings = EngineSettings(GRPC_HOST="127.0.0.1", GRPC_PORT=0)
+    settings = EngineSettings(GRPC_HOST="127.0.0.1", GRPC_PORT=0, SERVICE_AUTH_TOKEN=TEST_SERVICE_TOKEN)
     servicer = ResolutionEngineServicer(resolve_handler=fake_resolve)
     server, port = build_grpc_server(settings, servicer)
     server.start()
     try:
-        with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+        with authenticated_channel(port) as channel:
             stub = engine_pb2_grpc.ResolutionEngineStub(channel)
             events = list(
                 stub.Resolve(

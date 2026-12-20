@@ -10,6 +10,7 @@ from resolvos_engine.callback.client import GrpcBackendCallbackClient
 from resolvos_engine.config import get_settings
 from resolvos_engine.llm.client import LLMConfigurationError, build_llm_client
 from resolvos_engine.logging_setup import configure_logging, get_logger
+from resolvos_engine.server.auth import ServiceAuthError, require_service_token
 from resolvos_engine.server.grpc_server import ResolutionEngineServicer, build_grpc_server
 from resolvos_engine.workflow.checkpointer import build_checkpointer
 from resolvos_engine.workflow.graph import build_resolution_graph
@@ -23,13 +24,15 @@ def main() -> int:
     logger = get_logger(__name__)
 
     try:
+        service_token = require_service_token(settings.service_auth_token)
         llm_client = build_llm_client(settings)
-    except LLMConfigurationError as exc:
+    except (ServiceAuthError, LLMConfigurationError) as exc:
         logger.error("invalid_configuration", error=str(exc))
         return 2
 
     callback_client = GrpcBackendCallbackClient(
         target=settings.backend_callback_target,
+        service_token=service_token,
         timeout_seconds=settings.callback_timeout_seconds,
         max_retries=settings.callback_max_retries,
     )

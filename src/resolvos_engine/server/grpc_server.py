@@ -11,6 +11,7 @@ import structlog
 from resolvos_engine.config import EngineSettings
 from resolvos_engine.logging_setup import get_logger
 from resolvos_engine.proto.resolvos.engine.v1 import engine_pb2, engine_pb2_grpc
+from resolvos_engine.server.auth import TOKEN_METADATA_KEY, ServiceTokenInterceptor, require_service_token
 from resolvos_engine.workflow.nodes import InvalidReviewError
 
 logger = get_logger(__name__)
@@ -21,7 +22,8 @@ def _extract_metadata(context: grpc.ServicerContext | None) -> dict[str, str]:
         return {}
     meta: dict[str, str] = {}
     for key, value in context.invocation_metadata() or ():
-        meta[key.lower()] = str(value)
+        if key.lower() != TOKEN_METADATA_KEY:
+            meta[key.lower()] = str(value)
     return meta
 
 
@@ -157,6 +159,7 @@ def build_grpc_server(
 ) -> tuple[grpc.Server, int]:
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=settings.grpc_max_workers),
+        interceptors=(ServiceTokenInterceptor(require_service_token(settings.service_auth_token)),),
     )
     engine_pb2_grpc.add_ResolutionEngineServicer_to_server(servicer, server)
     bound_port = server.add_insecure_port(f"{settings.grpc_host}:{settings.grpc_port}")

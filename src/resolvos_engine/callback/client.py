@@ -12,6 +12,7 @@ import grpc
 from resolvos_engine.logging_setup import get_logger
 from resolvos_engine.money import MoneyError, parse_money
 from resolvos_engine.proto.resolvos.engine.v1 import callback_pb2, callback_pb2_grpc, engine_pb2
+from resolvos_engine.server.auth import TOKEN_METADATA_KEY
 
 logger = get_logger(__name__)
 
@@ -183,10 +184,13 @@ class GrpcBackendCallbackClient:
     def __init__(
         self,
         target: str,
+        *,
+        service_token: str,
         timeout_seconds: float = 10.0,
         max_retries: int = 2,
     ) -> None:
         self._target = target
+        self._service_token = service_token
         self._timeout = timeout_seconds
         self._max_retries = max(0, max_retries)
         self._channel = grpc.insecure_channel(target)
@@ -199,6 +203,7 @@ class GrpcBackendCallbackClient:
         return [
             ("tenant_id", tenant_id),
             ("trace_id", trace_id),
+            (TOKEN_METADATA_KEY, self._service_token),
         ]
 
     def _call_with_retry(self, operation: str, fn):
