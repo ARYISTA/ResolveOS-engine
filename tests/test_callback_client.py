@@ -64,7 +64,7 @@ def test_refund_with_unknown_outcome_is_repeated_identically(spring, code):
     assert _refund(client).status == "SUCCESS"
     assert len(servicer.requests) == 3
     assert len({r.SerializeToString() for r in servicer.requests}) == 1
-    assert all(0 < d <= 5 for d in servicer.deadlines)
+    assert servicer.deadlines == pytest.approx([5, 5, 5], abs=1)
 
 
 @pytest.mark.parametrize(
