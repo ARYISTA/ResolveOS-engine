@@ -500,6 +500,10 @@ class MockLLMClient:
 
 
 def build_llm_client(settings: EngineSettings) -> LLMClientProtocol:
+    if settings.llm_provider is None:
+        raise LLMConfigurationError(
+            "LLM_PROVIDER must be set explicitly: openai, openai_compatible, ollama, or mock (tests only)"
+        )
     if settings.llm_provider == "mock":
         logger.warning("llm_provider_is_mock", detail="decisions come from fixed rules, not a model")
         return MockLLMClient(settings)

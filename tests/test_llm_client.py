@@ -268,3 +268,11 @@ def test_decision_records_the_model_the_provider_served():
         "model_config": {"provider": "openai", "model": "gpt-4o-mini", "version": "unspecified", "date": "d"},
     }
     assert nodes.decision(state)["model_config"]["version"] == "gpt-4o-mini-2024-07-18"
+
+
+def test_provider_must_be_chosen_explicitly(monkeypatch):
+    """A deployment that forgets LLM_PROVIDER must not quietly run the fixed-rule mock."""
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    with pytest.raises(LLMConfigurationError, match="LLM_PROVIDER"):
+        build_llm_client(EngineSettings())
+    assert isinstance(build_llm_client(EngineSettings(LLM_PROVIDER="mock")), MockLLMClient)

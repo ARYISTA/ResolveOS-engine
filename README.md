@@ -55,7 +55,7 @@ Copy `.env.example` to `.env`:
 | `SERVICE_AUTH_TOKEN` | *(empty)* | **Required.** At least 32 printable ASCII characters without spaces, the same value as in Spring. The engine refuses to start without it |
 | `CALLBACK_TIMEOUT_SECONDS` | `10.0` | Per-callback gRPC deadline |
 | `CALLBACK_MAX_RETRIES` | `2` | Bounded retries of every callback on `UNAVAILABLE`/`DEADLINE_EXCEEDED` (`ExecuteRefund` too: Spring is idempotent per ticket) |
-| `LLM_PROVIDER` | `mock` | `openai`, `openai_compatible`, `ollama`, or `mock` (hosted providers never fall back to Ollama on failure) |
+| `LLM_PROVIDER` | *(none)* | **Required.** `openai`, `openai_compatible`, `ollama`, or `mock` (fixed rules, for tests and demos). The engine refuses to start when it is unset. Hosted providers never fall back to Ollama |
 | `LLM_MODEL` | `gpt-4o-mini` | Default model identifier |
 | `LLM_INTAKE_MODEL` | *(empty)* | Optional model override for `INTAKE` agent (defaults to `LLM_MODEL`) |
 | `LLM_DECISION_MODEL` | *(empty)* | Optional model override for `DECISION` agent (defaults to `LLM_MODEL`) |

@@ -31,8 +31,9 @@ class EngineSettings(BaseSettings):
     callback_max_retries: int = Field(default=2, alias="CALLBACK_MAX_RETRIES")
 
     # LLM Configuration (no silent fallback to Ollama or another provider)
-    llm_provider: Literal["openai", "openai_compatible", "ollama", "mock"] = Field(
-        default="mock", alias="LLM_PROVIDER"
+    # No default: forgetting it must not quietly run the fixed-rule mock (checked at startup).
+    llm_provider: Literal["openai", "openai_compatible", "ollama", "mock"] | None = Field(
+        default=None, alias="LLM_PROVIDER"
     )
     llm_model: str = Field(default="gpt-4o-mini", alias="LLM_MODEL")
     llm_intake_model: str = Field(default="", alias="LLM_INTAKE_MODEL")
