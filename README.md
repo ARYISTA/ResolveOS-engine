@@ -9,6 +9,16 @@ Python **LangGraph** orchestration engine for ResolvOS. It executes the 8-stage 
 - **Python LangGraph (`resolvos-engine`)**: Workflow orchestration, structured LLM inference (`INTAKE`, `DECISION`, `RISK`), durable HITL pause/resume (`interrupt()` / `Command(resume=...)`). Never connects directly to ResolvOS PostgreSQL financial tables.
 - **Spring Boot (`ResolveOS-be`)**: Sole authority for authentication, PostgreSQL Row-Level Security (RLS), case/transaction validation, `pgvector` policy retrieval, deterministic 7-rule `PolicyEnforcementPoint`, idempotent `RefundService`, and append-only `audit_logs`.
 
+### Guarantees
+
+- **Amounts**: Decimals and plain strings. `ExecuteRefund` receives the exact amount sent to `EnforceDecision`, or the exact human-approved amount after `ESCALATE`. Node output JSON keeps amounts as numbers for Spring and the frontend.
+- **Evidence**: with no retrieved clause the model is not called. With no clause, a cited clause that was not retrieved, or a refund without a citation, `DECISION` returns `NEEDS_INFO` with amount `0.00` and confidence `0`. On `ALLOW`, `EXECUTION` pays only `APPROVE_REFUND` or `PARTIAL_REFUND`.
+- **Failures**: invalid model output and unknown verdicts fail the node. `NodeFailed` errors never contain provider responses, keys or stack details; provider failures (timeout, connection, HTTP status) read differently from invalid model output.
+- **Repeats**: `Resolve` on a paused case repeats `HitlRequired` without calling the model. `Resolve` or `Resume` after a failed `EXECUTION` sends the same authorised amount again. A completed case returns its final decision.
+- **Service token**: both directions send `x-resolvos-service-token`. `Resolve`/`Resume` answer `UNAUTHENTICATED` without it. The token is sent in clear text, so use TLS or a private network between hosts.
+
+`Resume` status codes: `NOT_FOUND` (no checkpoint for this tenant and case), `INVALID_ARGUMENT` (decision is not `APPROVED`/`REJECTED`, or the approved amount is missing, not positive, has more than 2 decimals, or exceeds the transaction), `FAILED_PRECONDITION` (not paused, or already approved with another decision or amount), `PERMISSION_DENIED` (no tenant, or the decision changed after escalation).
+
 ---
 
 ## Prerequisites
@@ -38,25 +48,26 @@ Copy `.env.example` to `.env`:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `GRPC_HOST` | `0.0.0.0` | Bind address for `ResolutionEngine` gRPC server |
+| `GRPC_HOST` | `127.0.0.1` | Bind address for `ResolutionEngine` gRPC server. A container must set `0.0.0.0` (the Dockerfile does) |
 | `GRPC_PORT` | `50051` | Port for `ResolutionEngine` gRPC server |
 | `GRPC_MAX_WORKERS` | `16` | Thread pool size for gRPC server |
 | `BACKEND_CALLBACK_TARGET` | `localhost:9090` | Spring Boot `BackendCallback` gRPC target (`host:port`) |
+| `SERVICE_AUTH_TOKEN` | *(empty)* | **Required.** At least 32 printable ASCII characters without spaces, the same value as in Spring. The engine refuses to start without it |
 | `CALLBACK_TIMEOUT_SECONDS` | `10.0` | Per-callback gRPC deadline |
-| `CALLBACK_MAX_RETRIES` | `2` | Bounded retries for transient `UNAVAILABLE`/`DEADLINE_EXCEEDED` on read callbacks |
-| `LLM_PROVIDER` | `mock` | `openai`, `openai_compatible`, `ollama`, or `mock` (hosted providers never fall back to Ollama on failure) |
+| `CALLBACK_MAX_RETRIES` | `2` | Bounded retries of every callback on `UNAVAILABLE`/`DEADLINE_EXCEEDED` (`ExecuteRefund` too: Spring is idempotent per ticket) |
+| `LLM_PROVIDER` | *(none)* | **Required.** `openai`, `openai_compatible`, `ollama`, or `mock` (fixed rules, for tests and demos). The engine refuses to start when it is unset. Hosted providers never fall back to Ollama |
 | `LLM_MODEL` | `gpt-4o-mini` | Default model identifier |
 | `LLM_INTAKE_MODEL` | *(empty)* | Optional model override for `INTAKE` agent (defaults to `LLM_MODEL`) |
 | `LLM_DECISION_MODEL` | *(empty)* | Optional model override for `DECISION` agent (defaults to `LLM_MODEL`) |
 | `LLM_RISK_MODEL` | *(empty)* | Optional model override for `RISK` agent (defaults to `LLM_MODEL`) |
-| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL (auto-defaults to `http://localhost:11434/v1` when `LLM_PROVIDER=ollama`) |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL. Must be set for `openai_compatible` (auto-defaults to `http://localhost:11434/v1` when `LLM_PROVIDER=ollama`) |
 | `LLM_API_KEY` | *(empty)* | Required when `LLM_PROVIDER` is `openai` or `openai_compatible` |
 | `LLM_TEMPERATURE` | `0.0` | Sampling temperature |
 | `LLM_TIMEOUT_SECONDS` | `30.0` | Per-LLM HTTP request timeout |
 | `LLM_MAX_RETRIES` | `2` | Bounded retries for 429/5xx/malformed structured JSON |
-| `LLM_MODEL_VERSION` | `2024-07-18` | Recorded in `FinalDecisionEvent.model_config` and `ai_runs` |
+| `LLM_MODEL_VERSION` | *(empty)* | Recorded in `FinalDecisionEvent.model_config` and `ai_runs`. When empty, the model name reported by the provider is recorded, or `unspecified` |
 | `CHECKPOINT_BACKEND` | `sqlite` | `sqlite` (durable across restarts) or `memory` (ephemeral tests) |
-| `CHECKPOINT_SQLITE_PATH` | `.data/checkpoints.db` | SQLite checkpoint database file (WAL enabled) |
+| `CHECKPOINT_SQLITE_PATH` | `.data/checkpoints.db` | SQLite checkpoint database file (WAL, `synchronous=FULL`) |
 | `RETRIEVAL_TOP_K` | `4` | Default `top_k` passed to `BackendCallback.SearchPolicyChunks` |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
 
@@ -86,6 +97,17 @@ Copy `.env.example` to `.env`:
    npm run dev
    ```
    Open `http://localhost:3000/settings` and switch mode to **Live**.
+
+---
+
+## Docker
+
+```powershell
+docker build -t resolvos-engine .
+docker run --env-file .env -e GRPC_HOST=0.0.0.0 -v resolvos-checkpoints:/app/.data -p 127.0.0.1:50051:50051 resolvos-engine
+```
+
+`-e GRPC_HOST=0.0.0.0` overrides the loopback value from `.env`. Set `BACKEND_CALLBACK_TARGET` to an address the container can reach. The image runs as a non-root user and installs the versions pinned in `uv.lock`. Keep the volume: it holds the cases paused for review.
 
 ---
 

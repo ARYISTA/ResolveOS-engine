@@ -20,6 +20,7 @@ from resolvos_engine.workflow.checkpointer import build_checkpointer
 from resolvos_engine.workflow.graph import build_resolution_graph
 from resolvos_engine.workflow.nodes import WorkflowNodes
 from resolvos_engine.workflow.runner import WorkflowRunner
+from tests.conftest import TEST_SERVICE_TOKEN, authenticated_channel
 
 
 class _TestBackendCallbackServicer(callback_pb2_grpc.BackendCallbackServicer):
@@ -97,11 +98,12 @@ def _start_stack(cb_servicer: _TestBackendCallbackServicer):
     settings = EngineSettings(
         GRPC_HOST="127.0.0.1",
         GRPC_PORT=0,
+        SERVICE_AUTH_TOKEN=TEST_SERVICE_TOKEN,
         BACKEND_CALLBACK_TARGET=f"127.0.0.1:{cb_port}",
         LLM_PROVIDER="mock",
         CHECKPOINT_BACKEND="memory",
     )
-    cb_client = GrpcBackendCallbackClient(settings.backend_callback_target, timeout_seconds=5.0)
+    cb_client = GrpcBackendCallbackClient(settings.backend_callback_target, service_token=TEST_SERVICE_TOKEN, timeout_seconds=5.0)
     llm_client = MockLLMClient(settings)
     cp, _ = build_checkpointer(settings)
     nodes = WorkflowNodes(callback_client=cb_client, llm_client=llm_client, top_k=4)
@@ -119,7 +121,7 @@ def test_grpc_end_to_end_allow_flow():
     cb_servicer = _TestBackendCallbackServicer(verdict="ALLOW")
     cb_server, eng_server, cb_client, eng_port = _start_stack(cb_servicer)
     try:
-        with grpc.insecure_channel(f"127.0.0.1:{eng_port}") as ch:
+        with authenticated_channel(eng_port) as ch:
             stub = engine_pb2_grpc.ResolutionEngineStub(ch)
             events = list(
                 stub.Resolve(
@@ -157,7 +159,7 @@ def test_grpc_insufficient_evidence_and_deny_flow():
     cb_servicer = _TestBackendCallbackServicer(verdict="DENY", chunks_count=0)
     cb_server, eng_server, cb_client, eng_port = _start_stack(cb_servicer)
     try:
-        with grpc.insecure_channel(f"127.0.0.1:{eng_port}") as ch:
+        with authenticated_channel(eng_port) as ch:
             stub = engine_pb2_grpc.ResolutionEngineStub(ch)
             events = list(
                 stub.Resolve(
@@ -187,7 +189,7 @@ def test_grpc_decision_model_failure_emits_node_failed_and_stops():
     cb_servicer = _TestBackendCallbackServicer(verdict="ALLOW")
     cb_server, eng_server, cb_client, eng_port = _start_stack(cb_servicer)
     try:
-        with grpc.insecure_channel(f"127.0.0.1:{eng_port}") as ch:
+        with authenticated_channel(eng_port) as ch:
             stub = engine_pb2_grpc.ResolutionEngineStub(ch)
             events = list(
                 stub.Resolve(
@@ -216,7 +218,7 @@ def test_grpc_execution_failure_emits_node_failed():
     cb_servicer = _TestBackendCallbackServicer(verdict="ALLOW", refund_fail=True)
     cb_server, eng_server, cb_client, eng_port = _start_stack(cb_servicer)
     try:
-        with grpc.insecure_channel(f"127.0.0.1:{eng_port}") as ch:
+        with authenticated_channel(eng_port) as ch:
             stub = engine_pb2_grpc.ResolutionEngineStub(ch)
             events = list(
                 stub.Resolve(

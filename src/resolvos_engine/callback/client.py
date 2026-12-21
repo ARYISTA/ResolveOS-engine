@@ -10,13 +10,24 @@ from typing import Protocol
 import grpc
 
 from resolvos_engine.logging_setup import get_logger
+from resolvos_engine.money import MoneyError, parse_money
 from resolvos_engine.proto.resolvos.engine.v1 import callback_pb2, callback_pb2_grpc, engine_pb2
+from resolvos_engine.server.auth import TOKEN_METADATA_KEY
 
 logger = get_logger(__name__)
 
 _TRANSIENT_CODES = {
     grpc.StatusCode.UNAVAILABLE,
     grpc.StatusCode.DEADLINE_EXCEEDED,
+}
+
+
+# Spring writes the details of these for the caller. Others may carry addresses or SQL.
+_READABLE_CODES = {
+    grpc.StatusCode.NOT_FOUND,
+    grpc.StatusCode.PERMISSION_DENIED,
+    grpc.StatusCode.INVALID_ARGUMENT,
+    grpc.StatusCode.FAILED_PRECONDITION,
 }
 
 
@@ -28,6 +39,16 @@ class BackendCallbackError(RuntimeError):
         self.code = code
         self.detail = detail
         super().__init__(f"BackendCallback.{operation} failed ({code}): {detail}")
+
+    @property
+    def outcome_unknown(self) -> bool:
+        """The call may have taken effect in Spring although no answer arrived."""
+        return self.code in _TRANSIENT_CODES
+
+    @property
+    def public_message(self) -> str:
+        reason = self.detail if self.code is None or self.code in _READABLE_CODES else self.code.name
+        return f"Backend {self.operation} failed: {reason}"
 
 
 @dataclass(frozen=True)
@@ -163,10 +184,13 @@ class GrpcBackendCallbackClient:
     def __init__(
         self,
         target: str,
+        *,
+        service_token: str,
         timeout_seconds: float = 10.0,
         max_retries: int = 2,
     ) -> None:
         self._target = target
+        self._service_token = service_token
         self._timeout = timeout_seconds
         self._max_retries = max(0, max_retries)
         self._channel = grpc.insecure_channel(target)
@@ -179,10 +203,11 @@ class GrpcBackendCallbackClient:
         return [
             ("tenant_id", tenant_id),
             ("trace_id", trace_id),
+            (TOKEN_METADATA_KEY, self._service_token),
         ]
 
-    def _call_with_retry(self, operation: str, fn, *, allow_retry: bool = True):
-        attempts = (self._max_retries + 1) if allow_retry else 1
+    def _call_with_retry(self, operation: str, fn):
+        attempts = self._max_retries + 1
         last_exc: grpc.RpcError | None = None
         for attempt in range(attempts):
             try:
@@ -217,13 +242,17 @@ class GrpcBackendCallbackClient:
                 req, timeout=self._timeout, metadata=self._metadata(tenant_id, trace_id)
             ),
         )
+        try:
+            transaction_amount = parse_money(resp.transaction_amount, "transaction_amount")
+        except MoneyError as exc:
+            raise BackendCallbackError("GetCaseContext", None, str(exc)) from exc
         return CaseContextData(
             customer_id=resp.customer_id,
             customer_name=resp.customer_name,
             customer_tier=resp.customer_tier,
             customer_dispute_count=resp.customer_dispute_count,
             transaction_id=resp.transaction_id,
-            transaction_amount=Decimal(resp.transaction_amount or "0"),
+            transaction_amount=transaction_amount,
             transaction_status=resp.transaction_status,
             merchant=resp.merchant,
             occurred_at=resp.occurred_at,
@@ -339,13 +368,13 @@ class GrpcBackendCallbackClient:
             amount=amount,
             idempotency_key=idempotency_key,
         )
-        # RefundService is idempotent by idempotency_key + ticket_id; only retry transient transport failures once.
+        # After a transport failure the refund may have happened. Spring keeps one refund per ticket
+        # and returns it for a repeat, so the identical request is safe to send again.
         resp = self._call_with_retry(
             "ExecuteRefund",
             lambda: self._stub.ExecuteRefund(
                 req, timeout=self._timeout, metadata=self._metadata(tenant_id, trace_id)
             ),
-            allow_retry=False,
         )
         return ExecuteRefundData(
             refund_id=resp.refund_id,

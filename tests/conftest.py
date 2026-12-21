@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from decimal import Decimal
 from typing import Any
+
+import grpc
 
 from resolvos_engine.callback.client import (
     CaseContextData,
@@ -17,6 +20,22 @@ from resolvos_engine.callback.client import (
 from resolvos_engine.config import EngineSettings
 from resolvos_engine.llm.client import MockLLMClient
 from resolvos_engine.llm.schemas import DecisionOutput, IntakeOutput, RiskOutput, TokenUsage
+from resolvos_engine.server.auth import TOKEN_METADATA_KEY
+
+TEST_SERVICE_TOKEN = "test-service-token-" + "0" * 20
+
+
+class _TokenInterceptor(grpc.UnaryStreamClientInterceptor):
+    def intercept_unary_stream(self, continuation, client_call_details, request):
+        metadata = [*(client_call_details.metadata or ()), (TOKEN_METADATA_KEY, TEST_SERVICE_TOKEN)]
+        return continuation(client_call_details._replace(metadata=metadata), request)
+
+
+@contextmanager
+def authenticated_channel(port: int):
+    """Channel that sends the service token, as Spring does."""
+    with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+        yield grpc.intercept_channel(channel, _TokenInterceptor())
 
 
 class FakeBackendCallbackClient:
