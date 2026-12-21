@@ -16,6 +16,7 @@ from resolvos_engine.workflow.checkpointer import build_checkpointer
 from resolvos_engine.workflow.graph import build_resolution_graph
 from resolvos_engine.workflow.nodes import WorkflowNodes
 from resolvos_engine.workflow.runner import WorkflowRunner
+from resolvos_engine.workflow.state import make_thread_id
 from tests.conftest import FakeBackendCallbackClient, SpyMockLLMClient
 
 TENANT = {"tenant_id": "tenant-a", "trace_id": "trc"}
@@ -287,3 +288,42 @@ def test_failed_refund_then_success_reports_error_text_only_from_spring(engine):
     engine.cb.execute_refund = lambda **kw: ExecuteRefundData("", "FAILED", "", "Amount was refused")
     events = list(engine.resume())
     assert events[-1].node_failed.error == "Amount was refused"
+
+
+def test_tenant_and_case_ids_cannot_collide(tmp_path):
+    eng = Engine(FakeBackendCallbackClient(verdict="DENY"), tmp_path)
+
+    def resolve(tenant, case_id):
+        return list(eng.runner.resolve(
+            engine_pb2.ResolveCaseRequest(
+                tenant_id=tenant, case_id=case_id, customer_id="c", transaction_id="t",
+                ticket_text="x", requested_amount="10.00",
+            ),
+            {},
+        ))
+
+    try:
+        assert kinds(resolve("a:b", "c"))[-1] == "final_decision"
+        calls = len(eng.cb.calls)
+        assert kinds(resolve("a", "b:c"))[-1] == "final_decision"
+        assert len(eng.cb.calls) > calls  # its own run, not tenant a:b's decision
+        assert {c[1]["tenant_id"] for c in eng.cb.calls[calls:]} == {"a"}
+    finally:
+        eng.conn.close()
+
+
+def test_ids_without_colons_keep_their_pre_upgrade_thread(engine):
+    """Spring sends UUIDs, so existing checkpoints (tenant:case) stay reachable."""
+    assert make_thread_id("tenant-a", "case-1") == "tenant-a:case-1"
+    list(engine.resolve())
+    assert engine.graph.get_state({"configurable": {"thread_id": "tenant-a:case-1"}}).next == ("HUMAN_REVIEW",)
+
+
+def test_resolve_refuses_a_checkpoint_of_another_tenant_or_case(engine):
+    engine.graph.update_state(
+        {"configurable": {"thread_id": "tenant-a:case-1"}},
+        {"tenant_id": "tenant-x", "case_id": "case-1", "completed": True, "final_verdict": "ALLOW"},
+        as_node="EXECUTION",
+    )
+    with pytest.raises(PermissionError):
+        list(engine.resolve())

@@ -19,7 +19,15 @@ NODES_ORDER = (
 
 
 def make_thread_id(tenant_id: str, case_id: str) -> str:
-    """Tenant-scoped deterministic thread identifier for LangGraph checkpointing."""
+    """Tenant-scoped deterministic thread identifier for LangGraph checkpointing.
+
+    Ids without a colon (Spring sends UUIDs) keep the original `tenant:case` form, so existing
+    checkpoints stay reachable. Otherwise the tenant length is prefixed: `tenant:case` would let
+    ("a:b", "c") and ("a", "b:c") share a thread. A prefixed id has at least three colons, a
+    plain one exactly one, so the two forms never meet.
+    """
+    if ":" in tenant_id or ":" in case_id:
+        return f"{len(tenant_id)}:{tenant_id}:{case_id}"
     return f"{tenant_id}:{case_id}"
 
 

@@ -210,6 +210,8 @@ class WorkflowRunner:
         with self._lock_for(thread_id):
             snapshot = self._graph.get_state(config)
             existing: ResolutionState = snapshot.values
+            if existing and (existing.get("tenant_id"), existing.get("case_id")) != (request.tenant_id, case_id):
+                raise PermissionError("Checkpoint belongs to another tenant or case")
 
             # Spring delivers Resolve at least once, so each repeat must be harmless.
             if existing.get("completed") and not snapshot.next:
