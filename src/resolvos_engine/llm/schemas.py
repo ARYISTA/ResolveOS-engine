@@ -51,7 +51,7 @@ class DecisionOutput(BaseModel):
     @field_validator("recommended_amount")
     @classmethod
     def round_money(cls, v: Decimal) -> Decimal:
-        return v.quantize(Decimal("0.01"))
+        return v.quantize(Decimal("0.01")) + 0  # + 0 turns -0.00 into 0.00
 
 
 class RiskOutput(BaseModel):

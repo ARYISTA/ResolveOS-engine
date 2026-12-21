@@ -100,3 +100,14 @@ def test_wire_json_keeps_money_as_numbers():
          "output": {"recommendedAmount": Decimal("999999999999.99")}},
     )
     assert json.loads(ev.node_completed.output_json)["recommendedAmount"] == 999999999999.99
+
+
+def test_negative_zero_from_the_model_is_plain_zero():
+    out = DecisionOutput.model_validate(
+        {"decision": "REJECT", "recommended_amount": -0.0, "confidence": 0.9, "reasoning_summary": "r"}
+    )
+    assert str(out.recommended_amount) == "0.00"
+    state = _execution_state(
+        decision="REJECT", recommended_amount=str(out.recommended_amount), confidence=0.9, risk_level="LOW"
+    )
+    assert _nodes(FakeBackendCallbackClient(verdict="DENY")).enforcement(state).get("failed_node") is None
