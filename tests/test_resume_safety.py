@@ -205,8 +205,9 @@ def _serve(servicer: ResolutionEngineServicer):
     return server, grpc.insecure_channel(f"127.0.0.1:{port}")
 
 
-def test_cancelled_grpc_client_releases_the_lock_and_never_executes(tmp_path):
-    """The client leaves while DECISION runs; the refund must not happen behind its back."""
+def test_cancelled_grpc_client_run_finishes_once_and_releases_the_lock(tmp_path):
+    """The client leaves while DECISION runs. The run still ends in a committed state, so a
+    repeat replays that state instead of finding a half-finished case."""
     in_decision, go_on = threading.Event(), threading.Event()
 
     eng = Engine(FakeBackendCallbackClient(verdict="ALLOW"), tmp_path)
@@ -233,7 +234,9 @@ def test_cancelled_grpc_client_releases_the_lock_and_never_executes(tmp_path):
         lock = eng.runner._lock_for("tenant-a:case-1")
         assert lock.acquire(timeout=5)
         lock.release()
-        assert eng.cb.refund_executions == []
+        assert len(eng.cb.refund_executions) == 1
+        assert kinds(eng.resolve()) == ["final_decision"]
+        assert len(eng.cb.refund_executions) == 1
     finally:
         channel.close()
         server.stop(0).wait()
@@ -327,3 +330,30 @@ def test_resolve_refuses_a_checkpoint_of_another_tenant_or_case(engine):
     )
     with pytest.raises(PermissionError):
         list(engine.resolve())
+
+
+def _close_after(stream, node: str) -> None:
+    """The client leaves right after it receives NodeCompleted for `node`."""
+    for event in stream:
+        if event.WhichOneof("event") == "node_completed" and event.node_completed.node == node:
+            stream.close()
+            return
+    raise AssertionError(f"no NodeCompleted for {node}")
+
+
+def test_client_leaving_at_escalation_still_pauses_the_case(engine):
+    _close_after(engine.resolve(), "ENFORCEMENT")
+    assert engine.graph.get_state({"configurable": {"thread_id": "tenant-a:case-1"}}).next == ("HUMAN_REVIEW",)
+    assert kinds(engine.resume())[-1] == "final_decision"
+    assert [r["amount"] for r in engine.cb.refund_executions] == ["1000.00"]
+
+
+def test_client_leaving_after_the_review_keeps_the_approval(engine):
+    list(engine.resolve())
+    _close_after(engine.resume(), "HUMAN_REVIEW")
+    assert len(engine.cb.refund_executions) == 1  # the run finished without its client
+
+    for repeat in (engine.resume, engine.resolve):
+        assert kinds(repeat()) == ["final_decision"]  # replays, never re-runs
+    assert len(engine.cb.refund_executions) == 1
+    assert engine.llm.decision_calls == 1

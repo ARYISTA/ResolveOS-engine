@@ -164,16 +164,24 @@ class WorkflowRunner:
     ) -> Iterator[engine_pb2.EngineEvent]:
         """Stream one graph run, then the event that says how it ended."""
         seq = 0
-        # closing(): an abandoned client stream ends the graph run now, not at garbage collection.
         # durability="sync": a decision is on disk before the next node (the refund) starts.
         with closing(
             self._graph.stream(graph_input, config=config, stream_mode="custom", durability="sync")
         ) as chunks:
-            for chunk in chunks:
-                event = self._to_engine_event(case_id, seq + 1, trace_id, chunk)
-                if event is not None:
-                    seq += 1
-                    yield event
+            try:
+                for chunk in chunks:
+                    event = self._to_engine_event(case_id, seq + 1, trace_id, chunk)
+                    if event is not None:
+                        seq += 1
+                        yield event
+            except GeneratorExit:
+                # The client left. Stopping between nodes would leave a checkpoint that neither
+                # Resume nor Resolve can continue (for example an approval with no EXECUTION), so
+                # the run goes on to its end without the client. The case lock is held until then.
+                logger.warning("client_left_finishing_run", case_id=case_id)
+                for _ in chunks:
+                    pass
+                raise
 
         snapshot = self._graph.get_state(config)
         state: ResolutionState = snapshot.values
