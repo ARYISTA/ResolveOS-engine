@@ -23,7 +23,7 @@ WRONG = "w" * 40
 def engine_stub():
     handled = []
 
-    def handler(request, meta):
+    def handler(request, meta, **_):
         handled.append(meta)
         yield engine_pb2.EngineEvent(case_id=request.case_id, seq=1)
 

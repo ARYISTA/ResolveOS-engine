@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from concurrent import futures
 
 import grpc
@@ -33,13 +34,14 @@ class Engine:
         self.graph = build_resolution_graph(WorkflowNodes(cb, self.llm), checkpointer=saver)
         self.runner = WorkflowRunner(self.graph)
 
-    def resolve(self, meta=TENANT, case_id="case-1"):
+    def resolve(self, meta=TENANT, case_id="case-1", **kw):
         return self.runner.resolve(
             engine_pb2.ResolveCaseRequest(
                 tenant_id="tenant-a", case_id=case_id, customer_id="cust-1", transaction_id="txn-1",
                 ticket_text="Unauthorized debit", requested_amount="2500.00", trace_id="trc",
             ),
             meta,
+            **kw,
         )
 
     def resume(self, decision="APPROVED", amount="1000.00", meta=TENANT):
@@ -190,10 +192,9 @@ def test_resolve_refuses_mismatched_tenant_metadata(engine):
 def test_abandoned_stream_releases_the_case_lock(engine):
     stream = engine.resolve()
     next(stream)
-    lock = engine.runner._lock_for("tenant-a:case-1")
-    assert lock.locked()
+    assert engine.runner._locks["tenant-a:case-1"][0].locked()
     stream.close()
-    assert not lock.locked()
+    assert engine.runner._locks == {}  # released and pruned
     assert kinds(engine.resolve())[-1] == "hitl_required"
 
 
@@ -231,9 +232,10 @@ def test_cancelled_grpc_client_run_finishes_once_and_releases_the_lock(tmp_path)
         assert in_decision.wait(5)
         call.cancel()
         go_on.set()
-        lock = eng.runner._lock_for("tenant-a:case-1")
-        assert lock.acquire(timeout=5)
-        lock.release()
+        deadline = time.monotonic() + 5
+        while eng.runner._locks and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert eng.runner._locks == {}
         assert len(eng.cb.refund_executions) == 1
         assert kinds(eng.resolve()) == ["final_decision"]
         assert len(eng.cb.refund_executions) == 1
@@ -269,7 +271,7 @@ def test_resume_status_codes(engine):
 
 
 def test_internal_errors_are_not_sent_to_the_client():
-    def broken(request, meta):
+    def broken(request, meta, **_):
         raise RuntimeError("secret path C:/x")
         yield
 
@@ -357,3 +359,26 @@ def test_client_leaving_after_the_review_keeps_the_approval(engine):
         assert kinds(repeat()) == ["final_decision"]  # replays, never re-runs
     assert len(engine.cb.refund_executions) == 1
     assert engine.llm.decision_calls == 1
+
+
+def test_waiter_whose_client_left_does_no_work(engine):
+    first = engine.resolve()
+    next(first)  # holds the case lock
+    calls = len(engine.cb.calls)
+    waiter_done = []
+    waiter = threading.Thread(
+        target=lambda: waiter_done.append(kinds(engine.resolve(client_active=lambda: False)))
+    )
+    waiter.start()
+    waiter.join(5)
+    assert waiter_done == [[]]  # gave up while waiting, without running anything
+    first.close()
+    assert len(engine.cb.calls) > calls
+    assert all(name != "GetCaseContext" for name, _ in engine.cb.calls[calls:])
+    assert engine.runner._locks == {}
+
+
+def test_case_locks_do_not_accumulate(engine):
+    for case_id in ("case-1", "case-2", "case-3"):
+        list(engine.resolve(case_id=case_id))
+    assert engine.runner._locks == {}

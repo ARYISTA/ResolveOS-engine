@@ -48,14 +48,9 @@ class ResolutionEngineServicer(engine_pb2_grpc.ResolutionEngineServicer):
 
     def __init__(
         self,
-        resolve_handler: Callable[
-            [engine_pb2.ResolveCaseRequest, dict[str, str]], Iterable[engine_pb2.EngineEvent]
-        ]
-        | None = None,
-        resume_handler: Callable[
-            [engine_pb2.ResumeCaseRequest, dict[str, str]], Iterable[engine_pb2.EngineEvent]
-        ]
-        | None = None,
+        # Called as handler(request, metadata, client_active=context.is_active).
+        resolve_handler: Callable[..., Iterable[engine_pb2.EngineEvent]] | None = None,
+        resume_handler: Callable[..., Iterable[engine_pb2.EngineEvent]] | None = None,
     ) -> None:
         self._resolve_handler = resolve_handler
         self._resume_handler = resume_handler
@@ -88,7 +83,7 @@ class ResolutionEngineServicer(engine_pb2_grpc.ResolutionEngineServicer):
             )
 
         try:
-            yield from _while_connected(self._resolve_handler(request, meta), context)
+            yield from _while_connected(self._resolve_handler(request, meta, client_active=context.is_active), context)
         except grpc.RpcError:
             raise
         except ValueError as exc:
@@ -131,7 +126,7 @@ class ResolutionEngineServicer(engine_pb2_grpc.ResolutionEngineServicer):
             )
 
         try:
-            yield from _while_connected(self._resume_handler(request, meta), context)
+            yield from _while_connected(self._resume_handler(request, meta, client_active=context.is_active), context)
         except grpc.RpcError:
             raise
         except KeyError as exc:

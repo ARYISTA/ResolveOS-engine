@@ -276,3 +276,9 @@ def test_provider_must_be_chosen_explicitly(monkeypatch):
     with pytest.raises(LLMConfigurationError, match="LLM_PROVIDER"):
         build_llm_client(EngineSettings())
     assert isinstance(build_llm_client(EngineSettings(LLM_PROVIDER="mock")), MockLLMClient)
+
+
+def test_non_ascii_api_key_is_refused_without_echoing_it():
+    with pytest.raises(LLMConfigurationError) as info:
+        build_llm_client(EngineSettings(LLM_PROVIDER="openai", LLM_API_KEY="sk-é-secret"))
+    assert "secret" not in str(info.value)

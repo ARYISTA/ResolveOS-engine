@@ -96,6 +96,10 @@ def _resolve_base_url(settings: EngineSettings) -> str:
             f"LLM_API_KEY is required when LLM_PROVIDER={provider}. "
             "Refusing to fall back to another model or local Ollama."
         )
+    # httpx would quote a non-ASCII header character in its error, i.e. part of the key.
+    key = settings.llm_api_key.strip()
+    if key and not (key.isascii() and key.isprintable()):
+        raise LLMConfigurationError("LLM_API_KEY must contain printable ASCII characters only")
     if not settings.llm_model.strip():
         raise LLMConfigurationError("LLM_MODEL must not be blank")
     base_url = settings.llm_base_url.strip().rstrip("/")

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from decimal import Decimal
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from langgraph.types import Command
 
@@ -17,6 +17,12 @@ from resolvos_engine.workflow.nodes import validate_review
 from resolvos_engine.workflow.state import ResolutionState, make_thread_id
 
 logger = get_logger(__name__)
+
+_LOCK_POLL_SECONDS = 0.5
+
+
+def _always_active() -> bool:
+    return True
 
 
 def _wire_default(value: Any) -> Any:
@@ -42,17 +48,33 @@ class WorkflowRunner:
 
     def __init__(self, graph) -> None:
         self._graph = graph
-        # Per-thread lock prevents concurrent checkpoint corruption on duplicate calls
-        self._thread_locks: dict[str, threading.Lock] = {}
+        # One lock per case serialises duplicate calls. Entry: [lock, callers holding or waiting];
+        # an entry is removed when its last caller leaves, so the table does not grow.
+        self._locks: dict[str, list] = {}
         self._locks_guard = threading.Lock()
 
-    def _lock_for(self, thread_id: str) -> threading.Lock:
+    @contextmanager
+    def _case_lock(self, thread_id: str, client_active: Callable[[], bool]) -> Iterator[bool]:
+        """Yields True once the case lock is held, or False if the client left while waiting."""
         with self._locks_guard:
-            lock = self._thread_locks.get(thread_id)
-            if lock is None:
-                lock = threading.Lock()
-                self._thread_locks[thread_id] = lock
-            return lock
+            entry = self._locks.setdefault(thread_id, [threading.Lock(), 0])
+            entry[1] += 1
+        lock: threading.Lock = entry[0]
+        acquired = False
+        try:
+            while not acquired and client_active():
+                acquired = lock.acquire(timeout=_LOCK_POLL_SECONDS)
+            if acquired and not client_active():
+                lock.release()
+                acquired = False
+            yield acquired
+        finally:
+            if acquired:
+                lock.release()
+            with self._locks_guard:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._locks[thread_id]
 
     def _to_engine_event(
         self,
@@ -205,6 +227,7 @@ class WorkflowRunner:
         self,
         request: engine_pb2.ResolveCaseRequest,
         metadata: dict[str, str],
+        client_active: Callable[[], bool] = _always_active,
     ) -> Iterator[engine_pb2.EngineEvent]:
         caller_tenant = _tenant_from(metadata)
         if caller_tenant and caller_tenant != request.tenant_id:
@@ -215,7 +238,10 @@ class WorkflowRunner:
         config = {"configurable": {"thread_id": thread_id}}
         trace_id = request.trace_id or metadata.get("trace_id", "")
 
-        with self._lock_for(thread_id):
+        with self._case_lock(thread_id, client_active) as acquired:
+            if not acquired:
+                logger.info("client_left_while_waiting", case_id=case_id)
+                return
             snapshot = self._graph.get_state(config)
             existing: ResolutionState = snapshot.values
             if existing and (existing.get("tenant_id"), existing.get("case_id")) != (request.tenant_id, case_id):
@@ -256,6 +282,7 @@ class WorkflowRunner:
         self,
         request: engine_pb2.ResumeCaseRequest,
         metadata: dict[str, str],
+        client_active: Callable[[], bool] = _always_active,
     ) -> Iterator[engine_pb2.EngineEvent]:
         tenant_id = _tenant_from(metadata)
         if not tenant_id:
@@ -266,7 +293,10 @@ class WorkflowRunner:
         config = {"configurable": {"thread_id": thread_id}}
         trace_id = request.trace_id or metadata.get("trace_id", "")
 
-        with self._lock_for(thread_id):
+        with self._case_lock(thread_id, client_active) as acquired:
+            if not acquired:
+                logger.info("client_left_while_waiting", case_id=case_id)
+                return
             snapshot = self._graph.get_state(config)
             if not snapshot.values:
                 raise KeyError("No workflow checkpoint found for this case")

@@ -14,7 +14,7 @@ from tests.conftest import TEST_SERVICE_TOKEN, authenticated_channel
 
 
 def test_minimal_grpc_server_streams_events_and_validates_inputs():
-    def fake_resolve(req: engine_pb2.ResolveCaseRequest, meta: dict[str, str]):
+    def fake_resolve(req: engine_pb2.ResolveCaseRequest, meta: dict[str, str], **_):
         assert meta.get("trace_id") == req.trace_id
         yield engine_pb2.EngineEvent(
             case_id=req.case_id,
