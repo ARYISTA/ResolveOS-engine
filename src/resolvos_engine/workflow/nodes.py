@@ -20,6 +20,7 @@ from resolvos_engine.workflow.state import ResolutionState, compute_decision_ver
 logger = get_logger(__name__)
 
 PEP_VERDICTS = frozenset({"ALLOW", "DENY", "ESCALATE"})
+REFUND_DECISIONS = frozenset({"APPROVE_REFUND", "PARTIAL_REFUND"})
 
 
 class InvalidReviewError(ValueError):
@@ -69,23 +70,23 @@ def _fail(node: str, case_id: str, exc: Exception) -> dict[str, Any]:
     return {"failed_node": node, "error": public, "completed": False}
 
 
-def _abstain(requested_amount: Decimal, reason: str) -> DecisionOutput:
-    """No grounded recommendation exists: ask for human input and claim no confidence."""
+def _abstain(reason: str) -> DecisionOutput:
+    """No grounded recommendation exists: ask for human input, recommend nothing, claim no confidence."""
     return DecisionOutput(
         decision="NEEDS_INFO",
-        recommended_amount=requested_amount,
+        recommended_amount=Decimal("0.00"),
         confidence=0.0,
         reasoning_summary=reason,
     )
 
 
-def _ground(decision: DecisionOutput, chunks: list[dict[str, Any]], requested_amount: Decimal) -> DecisionOutput:
+def _ground(decision: DecisionOutput, chunks: list[dict[str, Any]]) -> DecisionOutput:
     """Accept a decision only if its citations were retrieved for this case."""
     retrieved = {c["chunkId"] for c in chunks}
     if not set(decision.cited_chunk_ids) <= retrieved:
-        return _abstain(requested_amount, "The model cited policy clauses that were not retrieved for this case.")
-    if decision.decision in ("APPROVE_REFUND", "PARTIAL_REFUND") and not decision.cited_chunk_ids:
-        return _abstain(requested_amount, "The model recommended a refund without citing a policy clause.")
+        return _abstain("The model cited policy clauses that were not retrieved for this case.")
+    if decision.decision in REFUND_DECISIONS and not decision.cited_chunk_ids:
+        return _abstain("The model recommended a refund without citing a policy clause.")
     return decision
 
 
@@ -285,9 +286,9 @@ class WorkflowNodes:
                     validation_summary=state.get("validation_message", ""),
                     policy_excerpts=chunks,
                 )
-                dec_out = _ground(dec_out, chunks, req_amt)
+                dec_out = _ground(dec_out, chunks)
             else:
-                dec_out = _abstain(req_amt, "No active policy clauses were retrieved for this case.")
+                dec_out = _abstain("No active policy clauses were retrieved for this case.")
                 usage = TokenUsage()
         except Exception as exc:
             return _fail(node, case_id, exc)
@@ -522,7 +523,8 @@ class WorkflowNodes:
         # Guard: only execute if PEP returned ALLOW or human explicitly APPROVED
         pep_verdict = state.get("pep_verdict")
         human_decision = state.get("human_decision")
-        if pep_verdict == "ALLOW":
+        # ALLOW pays only a refund decision; the engine does not rely on Spring escalating the rest.
+        if pep_verdict == "ALLOW" and state.get("decision") in REFUND_DECISIONS:
             authorized_amount = state.get("enforced_amount")
         elif pep_verdict == "ESCALATE" and human_decision == "APPROVED":
             authorized_amount = state.get("human_approved_amount")

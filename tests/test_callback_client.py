@@ -87,7 +87,8 @@ def test_exhausted_refund_retries_report_an_unknown_outcome(spring):
     _, client = spring([grpc.StatusCode.UNAVAILABLE] * 3)
     nodes = WorkflowNodes(client, MockLLMClient(EngineSettings(LLM_PROVIDER="mock")))
     out = nodes.execution(
-        {"tenant_id": "t", "case_id": "c", "trace_id": "x", "pep_verdict": "ALLOW", "enforced_amount": "10.00"}
+        {"tenant_id": "t", "case_id": "c", "trace_id": "x", "decision": "APPROVE_REFUND",
+         "pep_verdict": "ALLOW", "enforced_amount": "10.00"}
     )
     assert out["refund_status"] == "UNKNOWN"
     assert "may have been paid" in out["error"]

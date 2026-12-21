@@ -104,3 +104,16 @@ def test_node_error_hides_internal_details():
 
     cb.error = BackendCallbackError("ValidateCase", grpc.StatusCode.NOT_FOUND, "Case not found in tenant")
     assert "Case not found in tenant" in nodes.validation(state)["error"]
+
+
+def test_abstention_recommends_no_amount():
+    out = WorkflowNodes(FakeBackendCallbackClient(), MockLLMClient(SETTINGS)).decision(_state(policy_chunks=[]))
+    assert out["recommended_amount"] == "0.00"
+
+
+@pytest.mark.parametrize("decision", ["NEEDS_INFO", "REJECT", "", None])
+def test_allow_verdict_cannot_pay_out_a_non_refund_decision(decision):
+    cb = FakeBackendCallbackClient()
+    state = _state(decision=decision, pep_verdict="ALLOW", enforced_amount="100.00")
+    assert WorkflowNodes(cb, MockLLMClient(SETTINGS)).execution(state)["failed_node"] == "EXECUTION"
+    assert cb.refund_executions == []

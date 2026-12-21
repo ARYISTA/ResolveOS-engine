@@ -12,7 +12,7 @@ Python **LangGraph** orchestration engine for ResolvOS. It executes the 8-stage 
 ### Guarantees
 
 - **Amounts**: Decimals and plain strings. `ExecuteRefund` receives the exact amount sent to `EnforceDecision`, or the exact human-approved amount after `ESCALATE`. Node output JSON keeps amounts as numbers for Spring and the frontend.
-- **Evidence**: with no retrieved clause the model is not called. With no clause, a cited clause that was not retrieved, or a refund without a citation, `DECISION` returns `NEEDS_INFO` with confidence `0`.
+- **Evidence**: with no retrieved clause the model is not called. With no clause, a cited clause that was not retrieved, or a refund without a citation, `DECISION` returns `NEEDS_INFO` with amount `0.00` and confidence `0`. On `ALLOW`, `EXECUTION` pays only `APPROVE_REFUND` or `PARTIAL_REFUND`.
 - **Failures**: invalid model output and unknown verdicts fail the node. `NodeFailed` errors never contain provider responses, keys or stack details; provider failures (timeout, connection, HTTP status) read differently from invalid model output.
 - **Repeats**: `Resolve` on a paused case repeats `HitlRequired` without calling the model. `Resolve` or `Resume` after a failed `EXECUTION` sends the same authorised amount again. A completed case returns its final decision.
 - **Service token**: both directions send `x-resolvos-service-token`. `Resolve`/`Resume` answer `UNAUTHENTICATED` without it. The token is sent in clear text, so use TLS or a private network between hosts.

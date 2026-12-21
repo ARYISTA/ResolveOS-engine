@@ -55,7 +55,9 @@ def test_schema_parses_money_as_decimal_and_rejects_booleans():
 
 def test_execution_uses_only_the_enforced_amount():
     cb = FakeBackendCallbackClient()
-    state = _execution_state(pep_verdict="ALLOW", enforced_amount="750.25", recommended_amount="800.00")
+    state = _execution_state(
+        decision="PARTIAL_REFUND", pep_verdict="ALLOW", enforced_amount="750.25", recommended_amount="800.00"
+    )
     assert _nodes(cb).execution(state)["refund_status"] == "SUCCESS"
     assert cb.refund_executions[0]["amount"] == "750.25"
 
@@ -70,7 +72,7 @@ def test_execution_never_falls_back_to_the_requested_amount():
 def test_stale_human_amount_cannot_replace_the_enforced_amount():
     cb = FakeBackendCallbackClient()
     state = _execution_state(
-        pep_verdict="ALLOW", enforced_amount="750.25",
+        decision="PARTIAL_REFUND", pep_verdict="ALLOW", enforced_amount="750.25",
         human_decision="APPROVED", human_approved_amount="5000.00",
     )
     _nodes(cb).execution(state)
